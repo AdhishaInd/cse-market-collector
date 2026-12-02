@@ -27,10 +27,16 @@ Without the secrets, `collect.py` writes `data/YYYY/MM/YYYY-MM-DD.json.gz` local
 - Runs every day at 14:50, 16:30, 19:00 and 22:00 Colombo time; the first successful run saves the day and the rest
   do nothing. Nothing about trading days or hours is hard-coded:
   - holidays and weekends: nothing traded today, so nothing is saved;
-  - extended or late sessions: the run waits (up to 150 min) until the API reports the market closed;
+  - extended or late sessions: the run waits (up to 320 min, since GitHub sometimes starts scheduled runs hours
+    off time, mid-session) until the API reports the market closed;
+  - after the close CSE shows `Market Close (Statistics Being Finalized)` for up to 2+ hours before `Market Closed`.
+    Trading is over, so after 60 min of that the run archives the day anyway, and a later run replaces it once
+    the market shows `Market Closed` (the status at archive time is the `market_status` field of the raw blob);
   - special weekend sessions: picked up, because the runs are daily.
 - Checks at 23:15 (today) and 08:00 (previous day) compare the archive with the trading days the API itself
-  reports, which catches days when GitHub skipped or delayed every run.
+  reports, which catches days when GitHub skipped or delayed every run. A check that finds a session missing while
+  the market is closed collects it on the spot (the last session is served until the next one opens). Before
+  23:00 a check does not cover today, so it never closes a failure issue about today.
 - On any failure an issue labelled `collection-failure` is opened (or commented on), which emails the repo owner;
   the next run that archives a day or passes a check closes it (a run that finds nothing to do leaves it open).
   Rerun by hand from Actions -> CSE daily archive -> Run workflow.

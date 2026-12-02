@@ -9,14 +9,19 @@ day_summary), otherwise local files.
 Trading days and hours are not hard-coded: the script asks the API whether the market is open and whether
 anything traded today, so holidays, special sessions and changed hours are handled. Exit code 1 = needs attention.
 Local output: data/YYYY/MM/YYYY-MM-DD.json.gz."""
-import datetime as dt, gzip, json, os, random, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, datetime as dt, gzip, json, os, random, re, sys, time, urllib.error, urllib.parse, urllib.request, zlib
 
 BASE = "https://www.cse.lk/api/"
 HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36",
            "Origin": "https://www.cse.lk", "Referer": "https://www.cse.lk/", "Accept": "application/json"}
 TZ = dt.timezone(dt.timedelta(hours=5, minutes=30))
 GAP = 2.0                 # seconds between requests (plus jitter)
-MAX_WAIT_OPEN = 150 * 60  # wait at most this long for the market to close
+# GitHub fires the schedules at shifted times (some runs start mid-session), so a run waits through a whole session.
+MAX_WAIT_OPEN = 320 * 60  # wait at most this long for the market to close (job timeout: 355 min)
+# After the close CSE shows 'Market Close (Statistics Being Finalized)' (over 2 h on 1-2 Dec 2026) before
+# 'Market Closed'. Trading is over then, but the day's statistics may still change: wait this long, then archive
+# anyway (the data must not be lost) and let a later run replace it once the market shows 'Market Closed'.
+MAX_WAIT_FINAL = 60 * 60
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 _last = 0.0
 calls = 0
@@ -89,7 +94,6 @@ SCHEMA = [
 
 
 def _arg(v):
-    import base64
     if v is None:
         return {"type": "null"}
     if isinstance(v, bool) or isinstance(v, int):
@@ -128,6 +132,27 @@ def archived(day):
         res = sql([(SCHEMA[0], []), ("SELECT 1 FROM archive_day WHERE date = ?", [day.isoformat()])])
         return bool(res[1]["rows"])
     return os.path.exists(path_for(day))
+
+
+def stored_status(day):
+    """Market status recorded when the day was archived: None = not archived, '' = unknown (treated as final).
+    Read from the start of the raw blob, so the shared archive_day table keeps its columns."""
+    if not archived(day):
+        return None
+    if not TURSO_URL:
+        return ""
+    rows = sql([("SELECT data FROM archive_blob WHERE date = ? AND part = 0", [day.isoformat()])])[0]["rows"]
+    v = rows[0][0] if rows else {}
+    if v.get("type") != "blob":
+        return ""
+    b64 = v.get("base64", "")
+    head = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(base64.b64decode(b64 + "=" * (-len(b64) % 4)), 8192)
+    m = re.search(rb'"market_status":"([^"]*)"', head)
+    return m.group(1).decode() if m else ""
+
+
+def is_final(status):
+    return status is not None and (status == "" or "closed" in status.lower())
 
 
 def first_archived():
@@ -197,26 +222,45 @@ def recent_trading_days():
     return out
 
 
-def collect():
-    today = now().date()
-    if archived(today):
-        print(f"{today}: already archived, nothing to do"); return
-    # 1. wait for the close (hours are not assumed)
-    t0 = time.time()
+def wait_for_close():
+    """Wait until trading is over (hours are not assumed); returns the market status."""
+    t0, fin0 = time.time(), None
     while True:
         status = (api("marketStatus") or {}).get("status", "")
         if "closed" in status.lower():
-            break
-        if time.time() - t0 > MAX_WAIT_OPEN:
-            raise Fail(f"market still not closed after {MAX_WAIT_OPEN // 60} min (status: {status!r})")
+            return status
+        if status.lower().startswith("market close"):   # 'Market Close (Statistics Being Finalized)'
+            fin0 = fin0 or time.time()
+            if time.time() - fin0 >= MAX_WAIT_FINAL or time.time() - t0 >= MAX_WAIT_OPEN:
+                print(f"::warning::archiving while the market shows {status!r} (trading is over, statistics may "
+                      f"still change); a later run replaces the day once it shows 'Market Closed'", flush=True)
+                return status
+        else:
+            fin0 = None
+            if time.time() - t0 > MAX_WAIT_OPEN:
+                raise Fail(f"market still not closed after {MAX_WAIT_OPEN // 60} min (status: {status!r})")
         print(f"market status {status!r}; waiting 5 min", flush=True)
         time.sleep(300)
+
+
+def collect():
+    today = now().date()
+    st = stored_status(today)
+    if is_final(st):
+        print(f"{today}: already archived, nothing to do"); return
+    if st is not None:   # archived while CSE was still finalizing: replace it once the market shows 'Market Closed'
+        status = (api("marketStatus") or {}).get("status", "")
+        if "closed" not in status.lower():
+            print(f"{today}: archived while {st!r}; market still {status!r}, a later run replaces it"); return
+        print(f"{today}: archived while {st!r}; market now {status!r} - replacing it with the final figures", flush=True)
+    # 1. wait for the close
+    status = wait_for_close()
     # 2. did anything trade today?
     ts = (api("tradeSummary") or {}).get("reqTradeSummery") or []
     last = max((day_of(x["lastTradedTime"]) for x in ts if x.get("lastTradedTime")), default=None)
     reported = recent_trading_days()
-    if last != today and last is not None and last in reported and not archived(last) and today not in reported \
-            and (first_archived() is None or last >= first_archived()):
+    if last != today and last is not None and last in reported and today not in reported \
+            and (first_archived() is None or last >= first_archived()) and not is_final(stored_status(last)):
         # A run that starts after midnight (GitHub delays schedules by hours on some days) still finds the previous
         # session's data: it is served until the next session opens. Archive that session instead of losing it. The
         # per-stock check below (trade stamps must be of this day) still refuses data that has been reset.
@@ -288,12 +332,22 @@ def check():
     days = recent_trading_days()
     today = now().date()
     start = first_archived() or today   # days before the archive began are not "missing"
-    days = {d: v for d, v in days.items() if d >= start and not (d == today and now().hour < 23)}
-    missing = [d for d in sorted(days) if not archived(d)]   # today is only checked from 23:00
+    days = sorted(d for d in days if d >= start)
+    early = today in days and now().hour < 23 and not archived(today)   # today is only checked from 23:00
+    missing = [d for d in days if not archived(d) and not (d == today and early)]
+    status = ((api("marketStatus") or {}).get("status") or "").lower() if missing else ""
+    if "closed" in status or status.startswith("market close"):
+        # GitHub delays or drops whole days of collect runs; a missing session is still served until the next
+        # session opens, and collect() archives it (today's, or the previous session in a run after midnight).
+        print("missing " + ", ".join(map(str, missing)) + "; market closed - collecting now", flush=True)
+        collect()
+        missing = [d for d in missing if not archived(d)]
     if missing:
         raise Fail("trading days missing from the archive: " + ", ".join(map(str, missing))
                    + ". Same-day data cannot be fetched after it resets.")
-    print("archive complete for checked trading days:", ", ".join(map(str, sorted(days))) or "none")
+    if early:   # passed, but today is not covered: must not close a failure issue about today
+        print(f"archive complete except today ({today}), which is only checked from 23:00"); return
+    print("archive complete for checked trading days:", ", ".join(map(str, days)) or "none")
     gh_output("checked", "1")
 
 
