@@ -80,6 +80,7 @@ def gh_output(key, value):
 # ---------- storage: Turso (libSQL over HTTP) when TURSO_DATABASE_URL is set, else local files ----------
 TURSO_URL = os.environ.get("TURSO_DATABASE_URL", "").replace("libsql://", "https://").rstrip("/")
 TURSO_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
+PRICE_HISTORY_SOURCE = "turso:cse-market:day_summary"
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS archive_day (date TEXT PRIMARY KEY, fetched_at TEXT, stocks INTEGER,
        trade_rows INTEGER, short_stocks INTEGER, raw_bytes INTEGER, requests INTEGER)""",
@@ -164,9 +165,32 @@ def first_archived():
     return dt.date.fromisoformat(have[0]) if have else None
 
 
+def sync_price_history(day):
+    """Mirror this day's traded closes from day_summary into price_history when the main-DB tables exist."""
+    tables = sql([("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('price_history', 'security')", [])])[0]["rows"]
+    if len(tables) < 2:
+        return 0
+    res = sql([
+        ("DELETE FROM price_history WHERE date = ? AND source = ?", [day, PRICE_HISTORY_SOURCE]),
+        ("""INSERT OR REPLACE INTO price_history (symbol, date, close, high, low, volume, source, frequency)
+            SELECT d.symbol, d.date, d.close, d.high, d.low, d.share_volume, ?, 'DAILY'
+            FROM day_summary d
+            JOIN security s ON s.symbol = d.symbol
+            WHERE d.date = ?
+              AND d.close IS NOT NULL AND d.close > 0
+              AND (d.trades > 0 OR (d.trades IS NULL AND d.share_volume > 0))
+              AND NOT EXISTS (
+                  SELECT 1 FROM price_history p
+                  WHERE p.symbol = d.symbol AND p.date = d.date AND p.frequency = 'DAILY' AND p.source != ?
+              )""",
+         [PRICE_HISTORY_SOURCE, day, PRICE_HISTORY_SOURCE]),
+    ])
+    return res[1].get("affected_row_count", 0)
+
+
 def store(rec):
-    """Save one day. Turso: raw gzip JSON in 1 MB parts + trade and day_summary rows; archive_day is written last,
-    so a day counts as archived only when everything else is in."""
+    """Save one day. Turso: raw gzip JSON in 1 MB parts + trade, day_summary and price_history rows; archive_day is
+    written last, so a day counts as archived only when everything else is in."""
     day = rec["date"]
     raw = gzip.compress(json.dumps(rec, separators=(",", ":"), ensure_ascii=False).encode(), 9)
     if not TURSO_URL:
@@ -198,6 +222,7 @@ def store(rec):
         c = summ[j:j + 200]
         sql([("INSERT OR REPLACE INTO day_summary VALUES " + ",".join(["(?,?,?,?,?,?,?,?,?,?,?,?)"] * len(c)),
               [a for row in c for a in row])])
+    sync_price_history(day)
     ck = rec["checks"]
     sql([("INSERT INTO archive_day VALUES (?, ?, ?, ?, ?, ?, ?)", [day, rec["fetched_at"], ck["stocks"],
           ck["trade_rows"], len(ck["short_stocks"]), len(raw), ck["requests"]])])
