@@ -221,10 +221,14 @@ def extract_index_rows(rec):
         op = _num(hl.get("openValue"))
         hi = _num(hl.get("dailyHigh"))
         lo = _num(hl.get("dailyLow"))
-        if hi is not None and close > hi + 0.05:
-            raise Fail(f"{day} {code}: close {close} exceeds dailyHigh {hi}")
-        if lo is not None and close < lo - 0.05:
-            raise Fail(f"{day} {code}: close {close} below dailyLow {lo}")
+        if lo is not None and hi is not None and lo > hi + 0.05:
+            raise Fail(f"{day} {code}: dailyLow {lo} exceeds dailyHigh {hi}")
+        # CSE computes official closing index values from post-close VWAP/carried closes, so snp_high_low.lastValue
+        # can legitimately sit ~0.01%-0.25% outside intraday [dailyLow, dailyHigh]. Bound at 1% to catch bad prints.
+        if hi is not None and close > hi * 1.01:
+            raise Fail(f"{day} {code}: close {close} far exceeds dailyHigh {hi}")
+        if lo is not None and close < lo * 0.99:
+            raise Fail(f"{day} {code}: close {close} far below dailyLow {lo}")
         out.append((day, code, name, op, hi, lo, close, None, None, INDEX_HISTORY_SOURCE))
 
     add_headline("ASPI", "CSE All Share Price Index (ASPI)", dms.get("asi") if dms else None, aspi_hl)

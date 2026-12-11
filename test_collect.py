@@ -191,8 +191,21 @@ class TestIndexHistoryAndFreshness(unittest.TestCase):
         with self.assertRaises(collect.Fail):
             collect.extract_index_rows(base)
 
+        # Official VWAP close slightly outside intraday range (e.g. SP_SL20 on 2026-11-26) is accepted faithfully.
+        vwap_rec = sample_record("2026-11-26", [])
+        vwap_rec["dailyMarketSummery"] = [[{"tradeDate": 1795631400000, "asi": 21244.91, "spp": 6050.18}]]
+        vwap_rec["snp_high_low"] = {"lastValue": 6050.18, "openValue": 6062.83, "dailyLow": 6056.47, "dailyHigh": 6088.02}
+        vwap_rows = {r[1]: r for r in collect.extract_index_rows(vwap_rec)}
+        self.assertEqual(vwap_rows["SP_SL20"][6], 6050.18)
+
+        # Inverted intraday range or close >1% outside intraday range still fails closed.
+        inverted_hl = sample_record("2026-12-08", [])
+        inverted_hl["aspi_high_low"] = {"lastValue": 21450.0, "openValue": 21400.0, "dailyLow": 21500.0, "dailyHigh": 21390.0}
+        with self.assertRaises(collect.Fail):
+            collect.extract_index_rows(inverted_hl)
+
         bad_hl = sample_record("2026-12-08", [])
-        bad_hl["aspi_high_low"] = {"lastValue": 21600.0, "openValue": 21400.0, "dailyLow": 21390.0, "dailyHigh": 21500.0}
+        bad_hl["aspi_high_low"] = {"lastValue": 22000.0, "openValue": 21400.0, "dailyLow": 21390.0, "dailyHigh": 21500.0}
         with self.assertRaises(collect.Fail):
             collect.extract_index_rows(bad_hl)
 
