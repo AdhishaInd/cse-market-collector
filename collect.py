@@ -81,6 +81,7 @@ def gh_output(key, value):
 TURSO_URL = os.environ.get("TURSO_DATABASE_URL", "").replace("libsql://", "https://").rstrip("/")
 TURSO_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
 PRICE_HISTORY_SOURCE = "turso:cse-market:day_summary"
+INDEX_HISTORY_SOURCE = "turso:cse-market:archive"
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS archive_day (date TEXT PRIMARY KEY, fetched_at TEXT, stocks INTEGER,
        trade_rows INTEGER, short_stocks INTEGER, raw_bytes INTEGER, requests INTEGER)""",
@@ -91,6 +92,10 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS day_summary (date TEXT, symbol TEXT, name TEXT, open REAL, high REAL, low REAL,
        close REAL, prev_close REAL, share_volume INTEGER, trades INTEGER, turnover REAL, market_cap REAL,
        PRIMARY KEY (date, symbol))""",
+    """CREATE TABLE IF NOT EXISTS index_history (date TEXT NOT NULL, index_code TEXT NOT NULL, name TEXT,
+       open REAL, high REAL, low REAL, close REAL NOT NULL, change REAL, change_pct REAL, source TEXT NOT NULL,
+       PRIMARY KEY (date, index_code))""",
+    "CREATE INDEX IF NOT EXISTS index_history_code_date ON index_history (index_code, date)",
 ]
 
 
@@ -165,6 +170,141 @@ def first_archived():
     return dt.date.fromisoformat(have[0]) if have else None
 
 
+def _num(v):
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None
+
+
+def _daily_summary_for(rec):
+    day = rec.get("date")
+    for block in rec.get("dailyMarketSummery") or []:
+        for row in block or []:
+            td = row.get("tradeDate")
+            if td and day_of(td).isoformat() == day:
+                return row
+    return None
+
+
+def extract_index_rows(rec):
+    """Extract and cross-check ASPI, S&P SL20, TRI indices, and 20 GICS sector indices from one day's record.
+
+    Returns [] when the record has no index payloads (e.g. minimal fixtures). Raises Fail on cross-endpoint mismatch
+    or invalid OHLC bounds so corrupt captures never write into index_history / macro_value.
+    """
+    day = rec["date"]
+    dms = _daily_summary_for(rec)
+    aspi_hl = rec.get("aspi_high_low") or {}
+    snp_hl = rec.get("snp_high_low") or {}
+    mi_blocks = rec.get("marketIndices") or []
+    mi_rows = mi_blocks[0] if mi_blocks and isinstance(mi_blocks[0], list) else (mi_blocks if isinstance(mi_blocks, list) else [])
+
+    if dms is None and not aspi_hl and not snp_hl and not mi_rows:
+        return []
+
+    out = []
+
+    def add_headline(code, name, dms_val, hl):
+        hl_close = _num(hl.get("lastValue"))
+        dms_close = _num(dms_val)
+        if dms_close is not None and hl_close is not None and abs(dms_close - hl_close) > 0.15:
+            raise Fail(f"{day} {code}: dailyMarketSummery ({dms_close}) != high_low ({hl_close})")
+        close = dms_close if dms_close is not None else hl_close
+        if close is None:
+            return
+        if close <= 0:
+            raise Fail(f"{day} {code}: non-positive close {close}")
+        op = _num(hl.get("openValue"))
+        hi = _num(hl.get("dailyHigh"))
+        lo = _num(hl.get("dailyLow"))
+        if hi is not None and close > hi + 0.05:
+            raise Fail(f"{day} {code}: close {close} exceeds dailyHigh {hi}")
+        if lo is not None and close < lo - 0.05:
+            raise Fail(f"{day} {code}: close {close} below dailyLow {lo}")
+        out.append((day, code, name, op, hi, lo, close, None, None, INDEX_HISTORY_SOURCE))
+
+    add_headline("ASPI", "CSE All Share Price Index (ASPI)", dms.get("asi") if dms else None, aspi_hl)
+    add_headline("SP_SL20", "S&P Sri Lanka 20 index", dms.get("spp") if dms else None, snp_hl)
+
+    if dms:
+        for code, field, name in (
+            ("ASPI_TRI", "triasi", "CSE All Share Total Return Index"),
+            ("SP_SL20_TRI", "spt", "S&P Sri Lanka 20 Total Return Index"),
+        ):
+            val = _num(dms.get(field))
+            if val is not None:
+                if val <= 0:
+                    raise Fail(f"{day} {code}: non-positive close {val}")
+                out.append((day, code, name, None, None, None, val, None, None, INDEX_HISTORY_SOURCE))
+
+    seen_sectors = set()
+    for s in mi_rows:
+        if not isinstance(s, dict):
+            continue
+        code_raw = str(s.get("indexCode") or "").strip()
+        val = _num(s.get("indexValue"))
+        if not code_raw or val is None:
+            continue
+        if val <= 0:
+            raise Fail(f"{day} GICS:{code_raw}: non-positive indexValue {val}")
+        if code_raw in seen_sectors:
+            continue
+        seen_sectors.add(code_raw)
+        out.append((
+            day,
+            f"GICS:{code_raw}",
+            s.get("name") or s.get("indexName"),
+            None,
+            None,
+            None,
+            val,
+            _num(s.get("change")),
+            _num(s.get("percentage")),
+            INDEX_HISTORY_SOURCE,
+        ))
+    if mi_rows and len(seen_sectors) < 15:
+        raise Fail(f"{day}: expected >=15 GICS sector indices in marketIndices, got {len(seen_sectors)}")
+
+    return out
+
+
+def sync_index_history(rec):
+    """Write validated index closes into index_history (ASPI, S&P SL20, TRIs, and GICS sector indices)."""
+    day = rec["date"]
+    rows = extract_index_rows(rec)
+    if not rows:
+        return 0
+
+    # Day-over-day jump guard against previous stored index_history row (catches corrupt prints / decimal shifts).
+    prev_rows = sql([
+        ("""SELECT index_code, close FROM index_history ih
+            WHERE date = (SELECT MAX(date) FROM index_history WHERE index_code = ih.index_code AND date < ?)""", [day])
+    ])[0]["rows"]
+    prev_by_code = {}
+    for r in prev_rows:
+        code = r[0].get("value")
+        val = _num(r[1].get("value"))
+        if code and val and val > 0:
+            prev_by_code[code] = val
+    for row in rows:
+        code, close = row[1], row[6]
+        prev = prev_by_code.get(code)
+        if prev and abs(close - prev) / prev > 0.25:
+            raise Fail(f"{day} {code}: single-day jump {prev} -> {close} exceeds 25% sanity bound")
+
+    stmts = [("DELETE FROM index_history WHERE date = ? AND source = ?", [day, INDEX_HISTORY_SOURCE])]
+    stmts.append((
+        "INSERT OR REPLACE INTO index_history VALUES " + ",".join(["(?,?,?,?,?,?,?,?,?,?)"] * len(rows)),
+        [a for row in rows for a in row],
+    ))
+    sql(stmts)
+    return len(rows)
+
+
 def sync_price_history(day):
     """Mirror this day's traded closes from day_summary into price_history when the main-DB tables exist."""
     tables = sql([("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('price_history', 'security')", [])])[0]["rows"]
@@ -223,6 +363,7 @@ def store(rec):
         sql([("INSERT OR REPLACE INTO day_summary VALUES " + ",".join(["(?,?,?,?,?,?,?,?,?,?,?,?)"] * len(c)),
               [a for row in c for a in row])])
     sync_price_history(day)
+    sync_index_history(rec)
     ck = rec["checks"]
     sql([("INSERT INTO archive_day VALUES (?, ?, ?, ?, ?, ?, ?)", [day, rec["fetched_at"], ck["stocks"],
           ck["trade_rows"], len(ck["short_stocks"]), len(raw), ck["requests"]])])
@@ -377,6 +518,54 @@ def check():
 
 
 
+def replay_indices():
+    """Rebuild index_history (and macro_value mirror) from every gzipped archive_blob already stored in Turso."""
+    if not TURSO_URL:
+        raise Fail("TURSO_DATABASE_URL is not set")
+    sql([(s, []) for s in SCHEMA])
+    days = [r[0]["value"] for r in sql([("SELECT DISTINCT date FROM archive_blob ORDER BY date", [])])[0]["rows"]]
+    total_rows = 0
+    for day in days:
+        parts = sql([("SELECT data FROM archive_blob WHERE date = ? ORDER BY part", [day])])[0]["rows"]
+        raw = b"".join(
+            base64.b64decode(p[0]["base64"] + "=" * (-len(p[0]["base64"]) % 4))
+            for p in parts if p and p[0].get("type") == "blob"
+        )
+        rec = json.loads(gzip.decompress(raw))
+        total_rows += sync_index_history(rec)
+    print(f"replayed {len(days)} archived day(s), {total_rows} index_history rows")
+    return len(days), total_rows
+
+
+def check_freshness(max_fx_lag_days=7):
+    """Verify index_history covers every archived trading day and (when macro tables exist) FX is not stale."""
+    if not TURSO_URL:
+        return []
+    problems = []
+    missing_idx = sql([
+        ("""SELECT a.date FROM archive_day a
+            WHERE NOT EXISTS (SELECT 1 FROM index_history i WHERE i.date = a.date AND i.index_code = 'ASPI')
+            ORDER BY a.date""", [])
+    ])[0]["rows"]
+    if missing_idx:
+        dates = [r[0]["value"] for r in missing_idx]
+        problems.append(f"index_history missing ASPI for {len(dates)} archived day(s): {', '.join(dates[:5])}")
+
+    tables = sql([("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'macro_value'", [])])[0]["rows"]
+    if tables:
+        res = sql([
+            ("SELECT MAX(date) FROM archive_day", []),
+            ("SELECT MAX(date) FROM macro_value WHERE series_id = 'fx.usd.spot_daily'", []),
+        ])
+        max_arch = res[0]["rows"][0][0].get("value") if res[0]["rows"] else None
+        max_fx = res[1]["rows"][0][0].get("value") if res[1]["rows"] else None
+        if max_arch and max_fx:
+            lag = (dt.date.fromisoformat(max_arch) - dt.date.fromisoformat(max_fx)).days
+            if lag > max_fx_lag_days:
+                problems.append(f"fx.usd.spot_daily lags latest archive_day ({max_arch}) by {lag} days (latest FX {max_fx})")
+    return problems
+
+
 def upload(path):
     """Load a locally saved day file (data/YYYY/MM/date.json.gz) into Turso."""
     if not TURSO_URL:
@@ -391,6 +580,13 @@ if __name__ == "__main__":
     try:
         if mode == "upload":
             upload(sys.argv[2])
+        elif mode == "replay-indices":
+            replay_indices()
+        elif mode == "check-freshness":
+            probs = check_freshness()
+            if probs:
+                raise Fail("; ".join(probs))
+            print("freshness checks passed")
         else:
             {"collect": collect, "check": check}[mode]()
     except Fail as e:

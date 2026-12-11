@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "collect or check"
+        description: "collect, check, replay-indices, or check-freshness"
         default: collect
 
 permissions:
