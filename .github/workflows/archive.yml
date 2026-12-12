@@ -42,6 +42,18 @@ jobs:
           MODE: ${{ github.event.inputs.mode || ((github.event.schedule == '45 17 * * *' || github.event.schedule == '30 2 * * *') && 'check' || 'collect') }}
         run: python collect.py "$MODE"
 
+      # Every download (partial ones included) is written to data/backup/ before it is stored. Keeping it here means
+      # a failed or bad store can be redone after CSE resets the day: download the artifact, then
+      # `python collect.py upload <file>` (merges into what is stored; it can only add trades).
+      - name: Keep the raw download
+        if: always() && hashFiles('data/backup/**') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: cse-download-${{ github.run_id }}-${{ github.run_attempt }}
+          path: data/backup/
+          retention-days: 90
+          compression-level: 0
+
       - name: Notify on failure
         if: failure()
         env:
@@ -54,12 +66,14 @@ jobs:
 
           Run: $RUN_URL
           Trade-by-trade data is only served for the current day: rerun from the Actions tab (Run workflow) before it resets."
+          TITLE="CSE archive failed ${DAY:-$(TZ=Asia/Colombo date +%F)}"
           gh label create collection-failure --color B60205 2>/dev/null || true
-          OPEN=$(gh issue list --label collection-failure --state open --json number --jq '.[0].number')
+          OPEN=$(gh issue list --label collection-failure --state open --json number,title \
+            --jq "[.[] | select(.title == \"$TITLE\")][0].number // empty")
           if [ -n "$OPEN" ]; then
             gh issue comment "$OPEN" --body "$BODY"
           else
-            gh issue create --title "CSE archive failed ${DAY:-$(TZ=Asia/Colombo date +%F)}" --label collection-failure --body "$BODY"
+            gh issue create --title "$TITLE" --label collection-failure --body "$BODY"
           fi
 
       # The feed was complete but CSE's per-stock summary counted more trades for many stocks (e.g. 19 Nov 2026).
@@ -82,13 +96,18 @@ jobs:
           gh label create count-mismatch --color FBCA04 --description "CSE summary counts exceed the trade feed" 2>/dev/null || true
           gh issue create --title "CSE summary count mismatch ${DAY}" --label count-mismatch --body "$BODY"
 
-      # Only a run that archived a day or passed a check resolves anything; a no-op run ("no trading today",
-      # "already archived") must not close an open failure issue.
-      - name: Close failure issue after recovery
-        if: success() && (steps.run.outputs.archived != '' || steps.run.outputs.checked == '1')
+      # Failure issues are per day ("CSE archive failed <day>"). Only the days a run archived completely or a check
+      # verified are resolved; a no-op run ("no trading today", "already archived") resolves nothing, and success
+      # on one day never closes another day's issue (11 Dec 2026 closed the 10 Dec issue with 10 Dec still broken).
+      - name: Close failure issues of resolved days
+        if: success() && steps.run.outputs.resolved != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          RESOLVED: ${{ steps.run.outputs.resolved }}
         run: |
-          for n in $(gh issue list --label collection-failure --state open --json number --jq '.[].number'); do
-            gh issue close "$n" --comment "Recovered: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          for d in $RESOLVED; do
+            for n in $(gh issue list --label collection-failure --state open --json number,title \
+                --jq ".[] | select(.title == \"CSE archive failed $d\") | .number"); do
+              gh issue close "$n" --comment "Recovered: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            done
           done

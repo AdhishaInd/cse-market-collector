@@ -1,5 +1,6 @@
 """Offline tests for collect.py's price_history mirroring."""
 import base64
+import datetime as dt
 import gzip
 import json
 import os
@@ -235,6 +236,141 @@ class TestIndexHistoryAndFreshness(unittest.TestCase):
         self.assertEqual(len(probs), 2)
         self.assertIn("index_history missing ASPI", probs[0])
         self.assertIn("fx.usd.spot_daily lags", probs[1])
+
+
+
+D10 = "2026-12-10"
+MS = 1796875200000           # 2026-12-10 10:00 Colombo, in ms
+DAY_MS = 86_400_000
+
+
+def trade(i, t=MS):
+    return {"id": i, "s": i, "t": t + i, "p": 10.0, "q": 1}
+
+
+def day_record(day, status, trades_by_sym, summary=None):
+    rec = {"date": day, "fetched_at": f"{day}T15:30:00+05:30", "market_status": status,
+           "tradeSummary": summary or [{"symbol": s, "id": n, "price": 10.0, "tradevolume": len(r), "sharevolume": len(r)}
+                                       for n, (s, r) in enumerate(trades_by_sym.items())],
+           "trades": {s: {"id": n, "rows": r} for n, (s, r) in enumerate(trades_by_sym.items())}}
+    collect.add_checks(rec, 1)
+    return rec
+
+
+class TestNoTradeLoss(unittest.TestCase):
+    """10 Dec 2026 was archived complete while 'Statistics Being Finalized'; the 11 Dec morning run replaced it from a
+    partly reset feed (2,324 of 11,691 trades). A later download must only ever add trades."""
+
+    def setUp(self):
+        self.con = sqlite3.connect(":memory:")
+        self.patches = [mock.patch.object(collect, "TURSO_URL", "https://turso.test"),
+                        mock.patch.object(collect, "sql", side_effect=make_sql_runner(self.con))]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.con.close()
+
+    def stored_ids(self, day=D10):
+        return [r[0] for r in self.con.execute("SELECT trade_id FROM trade WHERE date = ? ORDER BY trade_id", (day,))]
+
+    def test_merge_keeps_stored_trades_and_adds_new_ones(self):
+        old = day_record(D10, "Market Close (Statistics Being Finalized)",
+                         {"A.N0000": [trade(1), trade(2), trade(3)], "B.N0000": [trade(4)]})
+        new = day_record(D10, "Market Closed", {"A.N0000": [trade(2), trade(5), trade(6, MS + DAY_MS)]})
+        added = collect.merge_stored(new, old)
+        self.assertEqual(added, 1)   # id 5; id 6 is stamped with the next day and ignored
+        self.assertEqual([r["id"] for r in new["trades"]["A.N0000"]["rows"]], [1, 2, 3, 5])
+        self.assertEqual([r["id"] for r in new["trades"]["B.N0000"]["rows"]], [4])
+        self.assertEqual({x["symbol"] for x in new["tradeSummary"]}, {"A.N0000", "B.N0000"})
+        self.assertEqual(new["merged"]["stored_trades"], 4)
+
+    def test_store_refuses_to_replace_with_fewer_trades(self):
+        collect.store(day_record(D10, "Market Closed", {"A.N0000": [trade(i) for i in range(1, 11)]}))
+        with self.assertRaises(collect.Fail):
+            collect.store(day_record(D10, "Market Closed", {"A.N0000": [trade(1), trade(2)]}))
+        self.assertEqual(len(self.stored_ids()), 10)
+
+    def test_index_failure_does_not_lose_the_day(self):
+        rec = day_record(D10, "Market Closed", {"A.N0000": [trade(1)]})
+        rec["aspi_high_low"] = {"lastValue": 22000.0, "openValue": 21400.0, "dailyLow": 21390.0, "dailyHigh": 21500.0}
+        with self.assertRaises(collect.Fail):
+            collect.store(rec)
+        self.assertEqual(self.stored_ids(), [1])
+        self.assertTrue(collect.archived(dt.date(2026, 12, 10)))
+
+    def run_collect(self, served, today="2026-12-11", status="Market Closed"):
+        """collect() against a fake CSE API serving `served` (the trades per symbol of 10 Dec)."""
+        ts = [{"id": n, "symbol": s, "tradevolume": 100, "lastTradedTime": MS} for n, s in enumerate(served)]
+        by_id = {n: rows for n, rows in enumerate(served.values())}
+
+        def api(ep, params=None, method="POST", tries=4):
+            if ep == "marketStatus":
+                return {"status": status}
+            if ep == "tradeSummary":
+                return {"reqTradeSummery": ts}
+            if ep == "dailyMarketSummery":
+                return [[{"tradeDate": MS, "marketTrades": 11691}]]
+            if ep == "companyChartDataByStock":
+                return {"chartData": by_id[params["stockId"]]}
+            return None
+
+        at = dt.datetime.fromisoformat(f"{today}T08:12:00+05:30")
+        with mock.patch.object(collect, "api", side_effect=api), mock.patch.object(collect, "now", return_value=at), \
+             mock.patch.object(collect, "save_backup"):
+            collect.collect()
+
+    def test_partly_reset_feed_cannot_overwrite_a_provisional_day(self):
+        full = {"A.N0000": [trade(i) for i in range(1, 81)], "B.N0000": [trade(i) for i in range(81, 101)]}
+        collect.store(day_record(D10, "Market Close (Statistics Being Finalized)", full))
+        self.run_collect({"A.N0000": [trade(i) for i in range(1, 11)], "B.N0000": []})
+        self.assertEqual(self.stored_ids(), list(range(1, 101)))
+        self.assertEqual(collect.stored_status(dt.date(2026, 12, 10)), "Market Closed")
+
+    def test_incomplete_day_is_refetched_and_filled(self):
+        part = {"A.N0000": [trade(1)] + [trade(i) for i in range(70, 101)]}
+        collect.store(day_record(D10, "Market Closed", part))
+        self.assertTrue(collect.incomplete(dt.date(2026, 12, 10)))
+        self.run_collect({"A.N0000": [trade(i) for i in range(1, 101)]})
+        self.assertEqual(self.stored_ids(), list(range(1, 101)))
+        self.assertFalse(collect.incomplete(dt.date(2026, 12, 10)))
+
+    def test_partial_download_is_backed_up(self):
+        calls = []
+
+        ts = [{"id": 0, "symbol": "A.N0000", "lastTradedTime": MS}, {"id": 1, "symbol": "B.N0000", "lastTradedTime": MS}]
+
+        def api(ep, params=None, method="POST", tries=4):
+            if ep == "companyChartDataByStock":
+                if params["stockId"] == 1:
+                    raise collect.Fail("companyChartDataByStock: HTTP 403 (blocked or rate limited)")
+                return {"chartData": [trade(1)]}
+            return {"marketStatus": {"status": "Market Closed"}, "tradeSummary": {"reqTradeSummery": ts},
+                    "dailyMarketSummery": [[{"tradeDate": MS, "marketTrades": 2}]]}.get(ep)
+
+        at = dt.datetime.fromisoformat(f"{D10}T15:00:00+05:30")
+        with mock.patch.object(collect, "api", side_effect=api), mock.patch.object(collect, "now", return_value=at), \
+             mock.patch.object(collect, "save_backup", side_effect=lambda rec, tag="": calls.append((tag, rec))):
+            with self.assertRaises(collect.Fail):
+                collect.collect()
+        self.assertEqual(len(calls), 1)
+        tag, rec = calls[0]
+        self.assertEqual(tag, "_partial")
+        self.assertEqual(rec["trades"]["A.N0000"]["rows"], [trade(1)])
+
+    def test_upload_of_a_backup_merges(self):
+        collect.store(day_record(D10, "Market Closed", {"A.N0000": [trade(i) for i in range(1, 51)]}))
+        backup = day_record(D10, "Market Closed", {"A.N0000": [trade(i) for i in range(40, 101)]})
+        del backup["checks"]   # partial backups have none
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "b.json.gz")
+            with gzip.open(path, "wt", encoding="utf-8") as f:
+                json.dump(backup, f)
+            collect.upload(path)
+        self.assertEqual(self.stored_ids(), list(range(1, 101)))
 
 
 if __name__ == "__main__":
