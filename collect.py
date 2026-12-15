@@ -128,7 +128,8 @@ def sql(statements):
             bad = [x for x in out["results"] if x.get("type") == "error"]
             if bad:
                 raise Fail(f"Turso: {bad[0].get('error')}")
-            return [x["response"].get("result") for x in out["results"] if x.get("type") == "ok"]
+            # one result per statement: the trailing "close" request's response (result None) is not one of them
+            return [x["response"].get("result") for x in out["results"][:len(reqs)]]
         except Fail:
             raise
         except Exception as e:

@@ -373,5 +373,21 @@ class TestNoTradeLoss(unittest.TestCase):
         self.assertEqual(self.stored_ids(), list(range(1, 101)))
 
 
+class SqlPipelineTest(unittest.TestCase):
+    """sql() against the shape of a real Turso /v2/pipeline response (the other tests replace sql())."""
+
+    def test_results_line_up_with_statements(self):
+        ok = lambda result: {"type": "ok", "response": {"type": "execute", "result": result}}
+        body = json.dumps({"results": [ok({"rows": []}), ok({"rows": [[{"type": "integer", "value": "7"}]]}),
+                                       {"type": "ok", "response": {"type": "close"}}]}).encode()
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = body
+        with mock.patch.object(collect, "TURSO_URL", "https://x"), \
+             mock.patch.object(collect.urllib.request, "urlopen", return_value=resp):
+            res = collect.sql([("CREATE TABLE IF NOT EXISTS t (a)", []), ("SELECT COUNT(*) FROM t", [])])
+        self.assertEqual(len(res), 2)
+        self.assertEqual(res[-1]["rows"][0][0]["value"], "7")   # store() reads the last statement's rows
+
+
 if __name__ == "__main__":
     unittest.main()
