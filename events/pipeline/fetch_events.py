@@ -35,6 +35,9 @@ COLO = dt.timezone(dt.timedelta(hours=5, minutes=30))
 # rolling feeds: endpoint -> (list field inside data, id field)
 FEEDS = {"approvedAnnouncement": ("approvedAnnouncements", "announcementId"),
          "getFinancialAnnouncement": ("reqFinancialAnnouncemnets", "id")}
+# getFinancialAnnouncement only holds a ~7-day window of financial filings and legitimately returns [] between
+# filing-deadline seasons; approvedAnnouncement should always carry recent general announcements.
+ALLOW_EMPTY_FEEDS = {"getFinancialAnnouncement"}
 STATIC_MAX_AGE_DAYS = 7
 _last = [0.0]
 STATS = {"requests": 0}
@@ -208,8 +211,12 @@ def fetch_feed(endpoint, today):
     field, idf = FEEDS[endpoint]
     seen = {r[idf] for r in all_feed_records(endpoint)}
     data = _request(endpoint, "POST", {})
-    recs = feed_records(data, endpoint)
+    if not isinstance(data, dict) or not isinstance(data.get(field), list):
+        raise Stop(f"{endpoint} unexpected response shape (expected list at {field!r})")
+    recs = list(data[field])
     if not recs:
+        if endpoint in ALLOW_EMPTY_FEEDS:
+            return 0, None
         raise Stop(f"{endpoint} returned no records (shape changed or blocked?)")
     ids = {r[idf] for r in recs}
     gap, hi, lo = feed_gap(seen, ids)

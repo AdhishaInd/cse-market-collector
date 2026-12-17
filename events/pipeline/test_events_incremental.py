@@ -116,6 +116,15 @@ class Fetch(TmpCache):
             with self.assertRaises(F.Stop):
                 F.fetch_feed("approvedAnnouncement", TODAY)
 
+    def test_empty_financial_feed_allowed_but_bad_shape_stops(self):
+        with self.fake(lambda e, p: {"reqFinancialAnnouncemnets": []}):
+            self.assertEqual(F.fetch_feed("getFinancialAnnouncement", TODAY), (0, None))
+        self.assertFalse((self.c / f"getFinancialAnnouncement__day-{TODAY.isoformat()}.json").exists())
+        for bad in (None, {}, {"reqFinancialAnnouncemnets": None}, {"reqFinancialAnnouncemnets": {}}, {"other": []}):
+            with self.fake(lambda e, p, b=bad: b):
+                with self.assertRaises(F.Stop):
+                    F.fetch_feed("getFinancialAnnouncement", TODAY)
+
     def test_daily_requests_only_what_can_change(self):
         fresh = rec(NOW - dt.timedelta(days=1), {"content": []})
         for t in "PIS":
